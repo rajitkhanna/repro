@@ -19,6 +19,11 @@ import { db } from "@/lib/db";
  * BUG: When new items are inserted, page 0's live subscription updates and
  * its endCursor shifts. But page 1+ still use stale cursors, so items that
  * get pushed past page 0's boundary fall into a gap between pages.
+ *
+ * FIX: Downstream page cursors are kept in sync with each preceding page's
+ * live endCursor (see the cursor-sync effect below). When page 0's endCursor
+ * shifts, pages 1+ re-subscribe with the updated cursor so the displaced
+ * item is picked up by the next page instead of disappearing.
  */
 
 const PAGE_SIZE = 5;
@@ -34,6 +39,20 @@ type PageInfo = {
   endCursor?: unknown | null;
   hasNextPage?: boolean;
 };
+
+/**
+ * Value-based comparison for opaque pagination cursors. InstantDB cursors
+ * are string tokens, so `===` is sufficient; the JSON fallback keeps this
+ * correct if a cursor is ever a plain object.
+ */
+function sameCursor(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
 
 export function usePaginatedItems(
   userId: string | undefined,
@@ -59,6 +78,32 @@ export function usePaginatedItems(
     setIsLoadingMore(false);
     sentinelVisibleRef.current = false;
   }, [userId]);
+
+  // Keep each downstream page's cursor aligned with the PREVIOUS page's
+  // live endCursor. `subscribeQuery` is live, so when a new item is inserted
+  // page 0's endCursor shifts and the item that fell out of page 0 must now
+  // be returned by page 1. Without this sync, page 1 keeps querying with the
+  // stale cursor captured at loadMore() time and that item vanishes into the
+  // gap between pages.
+  //
+  // The reducer returns the same array reference when nothing changed, so
+  // this never triggers redundant renders or re-subscriptions.
+  useEffect(() => {
+    setLoadedCursors((prev) => {
+      if (prev.length <= 1) return prev;
+      let changed = false;
+      const next = prev.slice();
+      for (let i = 0; i < prev.length - 1; i++) {
+        const info = pageInfos.get(i);
+        const liveCursor = info?.endCursor;
+        if (liveCursor == null) continue;
+        if (sameCursor(liveCursor, next[i + 1])) continue;
+        next[i + 1] = liveCursor;
+        changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [pageInfos]);
 
   // Subscribe to each loaded page independently
   useEffect(() => {
